@@ -1,0 +1,203 @@
+#!/bin/bash
+set -e
+
+APP="$HOME/Desktop/MedyaFarkBulucu.app"
+SRC="$HOME/Desktop/MedyaFarkBulucu.swift"
+
+rm -rf "$APP"
+
+cat > "$SRC" <<'EOF'
+import Cocoa
+import CryptoKit
+
+class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+
+        guard let folder1 = selectFolder(prompt: "1. Klasörü Seçin (MP3 / MP4)") else {
+            NSApp.terminate(nil)
+            return
+        }
+        guard let folder2 = selectFolder(prompt: "2. Klasörü Seçin (MP3 / MP4)") else {
+            NSApp.terminate(nil)
+            return
+        }
+
+        let files1 = scanFolder(url: folder1)
+        let files2 = scanFolder(url: folder2)
+
+        let onlyIn1 = files1.filter { files2[$0.key] == nil }.values.flatMap { $0 }.sorted()
+        let onlyIn2 = files2.filter { files1[$0.key] == nil }.values.flatMap { $0 }.sorted()
+
+        let dup1 = duplicateGroups(files1)
+        let dup2 = duplicateGroups(files2)
+
+        let common: [[String]] = files1.compactMap { (hash, paths1) in
+            guard let paths2 = files2[hash] else { return nil }
+            return paths1.sorted() + paths2.sorted()
+        }.sorted { $0[0] < $1[0] }
+
+        let none = "Yok."
+        let report = """
+        === YÜKSEK HASSASİYETLİ (SHA-256) MEDYA KARŞILAŞTIRMA RAPORU ===
+        Tarih: \(Date())
+        1. Klasör: \(folder1.path)
+        2. Klasör: \(folder2.path)
+
+        --- SADECE 1. KLASÖRDE BULUNANLAR (\(onlyIn1.count) adet) ---
+        \(onlyIn1.isEmpty ? none : onlyIn1.joined(separator: "\n"))
+
+        --- SADECE 2. KLASÖRDE BULUNANLAR (\(onlyIn2.count) adet) ---
+        \(onlyIn2.isEmpty ? none : onlyIn2.joined(separator: "\n"))
+
+        --- 1. KLASÖR İÇİNDE MÜKERRER (AYNI) DOSYALAR (\(dup1.count) grup) ---
+        \(dup1.isEmpty ? none : format(dup1))
+
+        --- 2. KLASÖR İÇİNDE MÜKERRER (AYNI) DOSYALAR (\(dup2.count) grup) ---
+        \(dup2.isEmpty ? none : format(dup2))
+
+        --- HER İKİ KLASÖRDE DE BULUNAN AYNI DOSYALAR (\(common.count) grup) ---
+        \(common.isEmpty ? none : format(common))
+        """
+
+        let desktopURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first!
+        let reportURL = desktopURL.appendingPathComponent("Farkli_Medya_Listesi.txt")
+
+        do {
+            try report.write(to: reportURL, atomically: true, encoding: .utf8)
+        } catch {
+            let hata = NSAlert()
+            hata.messageText = "Rapor yazılamadı"
+            hata.informativeText = error.localizedDescription
+            hata.runModal()
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "Tarama Tamamlandı"
+        alert.informativeText = """
+        1. Klasöre özel: \(onlyIn1.count) dosya
+        2. Klasöre özel: \(onlyIn2.count) dosya
+        1. Klasörde mükerrer: \(dup1.count) grup
+        2. Klasörde mükerrer: \(dup2.count) grup
+        İki klasörde ortak: \(common.count) grup
+
+        Detaylı liste Masaüstüne 'Farkli_Medya_Listesi.txt' olarak kaydedildi.
+        """
+        alert.addButton(withTitle: "Listeyi Aç")
+        alert.addButton(withTitle: "Kapat")
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(reportURL)
+        }
+        NSApp.terminate(nil)
+    }
+
+    func duplicateGroups(_ files: [String: [String]]) -> [[String]] {
+        return files.values
+            .filter { $0.count > 1 }
+            .map { $0.sorted() }
+            .sorted { $0[0] < $1[0] }
+    }
+
+    func format(_ groups: [[String]]) -> String {
+        return groups.enumerated().map { (i, g) in
+            "[\(i + 1)] \(g.count) dosya\n" + g.map { "    " + $0 }.joined(separator: "\n")
+        }.joined(separator: "\n\n")
+    }
+
+    func selectFolder(prompt: String) -> URL? {
+        let panel = NSOpenPanel()
+        panel.message = prompt
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    func scanFolder(url: URL) -> [String: [String]] {
+        var result: [String: [String]] = [:]
+        let extensions = ["mp3", "mp4"]
+        if let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for case let fileURL as URL in enumerator {
+                guard extensions.contains(fileURL.pathExtension.lowercased()) else { continue }
+                if let hash = sha256(url: fileURL) {
+                    result[hash, default: []].append(fileURL.path)
+                }
+            }
+        }
+        return result
+    }
+
+    func sha256(url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while autoreleasepool(invoking: {
+            let data = handle.readData(ofLength: 1024 * 1024)
+            if data.isEmpty { return false }
+            hasher.update(data: data)
+            return true
+        }) {}
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
+EOF
+
+mkdir -p "$APP/Contents/MacOS"
+
+cat > "$APP/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>MedyaFarkBulucu</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.local.medyafarkbulucu</string>
+    <key>CFBundleName</key>
+    <string>MedyaFarkBulucu</string>
+    <key>CFBundleDisplayName</key>
+    <string>Medya Fark Bulucu</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.1</string>
+    <key>CFBundleVersion</key>
+    <string>2</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSArchitecturePriority</key>
+    <array>
+        <string>arm64</string>
+    </array>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Raporu Masaüstüne kaydetmek için gerekli.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>Harici diskteki medya dosyalarını karşılaştırmak için gerekli.</string>
+</dict>
+</plist>
+EOF
+
+swiftc -O -swift-version 5 \
+  -target arm64-apple-macos15.0 \
+  -o "$APP/Contents/MacOS/MedyaFarkBulucu" \
+  "$SRC"
+
+chmod +x "$APP/Contents/MacOS/MedyaFarkBulucu"
+codesign --force --deep --sign - "$APP"
+rm -f "$SRC"
+
+open "$APP"

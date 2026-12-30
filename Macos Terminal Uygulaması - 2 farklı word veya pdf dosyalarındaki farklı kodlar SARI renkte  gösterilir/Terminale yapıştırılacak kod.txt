@@ -1,0 +1,500 @@
+#!/bin/bash
+set -e
+
+APP="$HOME/Desktop/DosyaFarkBulucu.app"
+SRC="$HOME/Desktop/DosyaFarkBulucu.swift"
+
+rm -rf "$APP"
+
+cat > "$SRC" <<'EOF'
+import Cocoa
+import PDFKit
+import ImageIO
+
+struct Marks {
+    var fullLines = Set<Int>()
+    var chars = [Int: Set<Int>]()
+    var changedLineCount: Int { fullLines.union(chars.keys).count }
+}
+
+class SSParser: NSObject, XMLParserDelegate {
+    var strings: [String] = []
+    var current = ""
+    var buf = ""
+    var inT = false
+    func parser(_ p: XMLParser, didStartElement e: String, namespaceURI: String?, qualifiedName: String?, attributes a: [String: String]) {
+        if e == "si" { current = "" }
+        if e == "t" { inT = true; buf = "" }
+    }
+    func parser(_ p: XMLParser, foundCharacters s: String) { if inT { buf += s } }
+    func parser(_ p: XMLParser, didEndElement e: String, namespaceURI: String?, qualifiedName: String?) {
+        if e == "t" { current += buf; inT = false }
+        if e == "si" { strings.append(current) }
+    }
+}
+
+class SheetParser: NSObject, XMLParserDelegate {
+    let shared: [String]
+    let sheet: String
+    var lines: [String] = []
+    var ref = ""
+    var type = ""
+    var value = ""
+    var buf = ""
+    var inText = false
+    init(shared: [String], sheet: String) { self.shared = shared; self.sheet = sheet }
+    func parser(_ p: XMLParser, didStartElement e: String, namespaceURI: String?, qualifiedName: String?, attributes a: [String: String]) {
+        if e == "c" { ref = a["r"] ?? ""; type = a["t"] ?? ""; value = "" }
+        if e == "v" || e == "t" { inText = true; buf = "" }
+    }
+    func parser(_ p: XMLParser, foundCharacters s: String) { if inText { buf += s } }
+    func parser(_ p: XMLParser, didEndElement e: String, namespaceURI: String?, qualifiedName: String?) {
+        if e == "v" { value = buf; inText = false }
+        if e == "t" { if type == "inlineStr" { value += buf }; inText = false }
+        if e == "c" {
+            var val = value
+            if type == "s", let idx = Int(value), idx < shared.count { val = shared[idx] }
+            if !val.isEmpty { lines.append("\(sheet)!\(ref) = \(val)") }
+        }
+    }
+}
+
+class PPTParser: NSObject, XMLParserDelegate {
+    var lines: [String] = []
+    var para = ""
+    var buf = ""
+    var inT = false
+    func parser(_ p: XMLParser, didStartElement e: String, namespaceURI: String?, qualifiedName: String?, attributes a: [String: String]) {
+        if e == "a:t" { inT = true; buf = "" }
+    }
+    func parser(_ p: XMLParser, foundCharacters s: String) { if inT { buf += s } }
+    func parser(_ p: XMLParser, didEndElement e: String, namespaceURI: String?, qualifiedName: String?) {
+        if e == "a:t" { para += buf; inT = false }
+        if e == "a:p" { if !para.isEmpty { lines.append(para) }; para = "" }
+    }
+}
+
+class AppDelegate: NSObject, NSApplicationDelegate {
+    var window: NSWindow!
+    let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "heic", "webp", "psd", "icns"]
+    let tolerance = 0
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+
+        guard let url1 = selectFile(prompt: "1. Dosyayı Seçin") else { NSApp.terminate(nil); return }
+        guard let url2 = selectFile(prompt: "2. Dosyayı Seçin") else { NSApp.terminate(nil); return }
+
+        let img1 = imageExts.contains(url1.pathExtension.lowercased())
+        let img2 = imageExts.contains(url2.pathExtension.lowercased())
+
+        if img1 && img2 {
+            showImageDiff(url1, url2)
+        } else if img1 != img2 {
+            fail("Bir resim ile bir belge karşılaştırılamaz. İki dosya da aynı türden olmalı.")
+        } else {
+            showTextDiff(url1, url2)
+        }
+    }
+
+    func fail(_ msg: String) {
+        let a = NSAlert()
+        a.messageText = "Karşılaştırılamadı"
+        a.informativeText = msg
+        a.runModal()
+        NSApp.terminate(nil)
+    }
+
+    func selectFile(prompt: String) -> URL? {
+        let panel = NSOpenPanel()
+        panel.message = prompt
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    func unzipData(_ url: URL, _ entry: String) -> Data? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        p.arguments = ["-p", url.path, entry]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        do { try p.run() } catch { return nil }
+        let d = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return p.terminationStatus == 0 ? d : nil
+    }
+
+    func unzipList(_ url: URL) -> [String]? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        p.arguments = ["-Z1", url.path]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        do { try p.run() } catch { return nil }
+        let d = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0, let s = String(data: d, encoding: .utf8) else { return nil }
+        return s.components(separatedBy: "\n").filter { !$0.isEmpty }
+    }
+
+    func xlsxText(_ url: URL) -> String? {
+        guard let names = unzipList(url) else { return nil }
+        var shared: [String] = []
+        if let d = unzipData(url, "xl/sharedStrings.xml") {
+            let sp = SSParser()
+            let xp = XMLParser(data: d)
+            xp.delegate = sp
+            xp.parse()
+            shared = sp.strings
+        }
+        let sheets = names
+            .filter { $0.hasPrefix("xl/worksheets/sheet") && $0.hasSuffix(".xml") }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        if sheets.isEmpty { return nil }
+        var out: [String] = []
+        for (n, s) in sheets.enumerated() {
+            guard let d = unzipData(url, s) else { continue }
+            let sp = SheetParser(shared: shared, sheet: "Sayfa\(n + 1)")
+            let xp = XMLParser(data: d)
+            xp.delegate = sp
+            xp.parse()
+            out += sp.lines
+        }
+        return out.joined(separator: "\n")
+    }
+
+    func pptxText(_ url: URL) -> String? {
+        guard let names = unzipList(url) else { return nil }
+        let slides = names
+            .filter { $0.hasPrefix("ppt/slides/slide") && $0.hasSuffix(".xml") }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        if slides.isEmpty { return nil }
+        var out: [String] = []
+        for (n, s) in slides.enumerated() {
+            guard let d = unzipData(url, s) else { continue }
+            let sp = PPTParser()
+            let xp = XMLParser(data: d)
+            xp.delegate = sp
+            xp.parse()
+            out.append("--- Slayt \(n + 1) ---")
+            out += sp.lines
+        }
+        return out.joined(separator: "\n")
+    }
+
+    func extractText(_ url: URL) -> String? {
+        let ext = url.pathExtension.lowercased()
+        switch ext {
+        case "pdf":
+            return PDFDocument(url: url)?.string
+        case "docx", "doc", "rtf", "rtfd", "odt", "html", "htm", "webarchive":
+            return (try? NSAttributedString(url: url, options: [:], documentAttributes: nil))?.string
+        case "xlsx":
+            return xlsxText(url)
+        case "pptx":
+            return pptxText(url)
+        default:
+            if let s = try? String(contentsOf: url, encoding: .utf8) { return s }
+            if let data = try? Data(contentsOf: url), !data.prefix(8000).contains(0) {
+                return String(data: data, encoding: .isoLatin1)
+            }
+            return nil
+        }
+    }
+
+    func showTextDiff(_ url1: URL, _ url2: URL) {
+        guard let t1 = extractText(url1), let t2 = extractText(url2) else {
+            fail("Bu dosya türü desteklenmiyor veya içinden metin çıkarılamadı (ör. eski .xls, taranmış PDF).")
+            return
+        }
+        let a = splitLines(t1)
+        let b = splitLines(t2)
+        let (marksA, marksB) = computeMarks(a, b)
+
+        let left = makePane(title: url1.lastPathComponent, lines: a, marks: marksA)
+        let right = makePane(title: url2.lastPathComponent, lines: b, marks: marksB)
+        showWindow([left, right], title: "Farklı satır: solda \(marksA.changedLineCount), sağda \(marksB.changedLineCount)")
+    }
+
+    func showWindow(_ views: [NSView], title: String) {
+        let stack = NSStackView(views: views)
+        stack.orientation = .horizontal
+        stack.distribution = .fillEqually
+        stack.spacing = 8
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 750),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = title
+        window.contentView = stack
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func loadCG(_ url: URL) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(src, 0, nil)
+    }
+
+    func render(_ img: CGImage, _ W: Int, _ H: Int) -> [UInt8] {
+        var buf = [UInt8](repeating: 0, count: W * H * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        buf.withUnsafeMutableBytes { p in
+            if let ctx = CGContext(data: p.baseAddress, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W * 4,
+                                   space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                ctx.draw(img, in: CGRect(x: 0, y: H - img.height, width: img.width, height: img.height))
+            }
+        }
+        return buf
+    }
+
+    func makeNSImage(_ buf: [UInt8], _ W: Int, _ H: Int) -> NSImage? {
+        guard let provider = CGDataProvider(data: Data(buf) as CFData) else { return nil }
+        guard let cg = CGImage(width: W, height: H, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: W * 4,
+                               space: CGColorSpaceCreateDeviceRGB(),
+                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                               provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: W, height: H))
+    }
+
+    func showImageDiff(_ url1: URL, _ url2: URL) {
+        guard let c1 = loadCG(url1), let c2 = loadCG(url2) else {
+            fail("Resim dosyalarından biri okunamadı.")
+            return
+        }
+        let W = max(c1.width, c2.width)
+        let H = max(c1.height, c2.height)
+        var b1 = render(c1, W, H)
+        var b2 = render(c2, W, H)
+
+        var diffIdx: [Int] = []
+        let n = W * H
+        for i in 0..<n {
+            let o = i * 4
+            let d = max(abs(Int(b1[o]) - Int(b2[o])), abs(Int(b1[o + 1]) - Int(b2[o + 1])),
+                        abs(Int(b1[o + 2]) - Int(b2[o + 2])), abs(Int(b1[o + 3]) - Int(b2[o + 3])))
+            if d > tolerance { diffIdx.append(i) }
+        }
+
+        let r = diffIdx.count <= 500_000 ? max(0, max(W, H) / 800) : 0
+        func paint(_ buf: inout [UInt8], _ i: Int) {
+            let x = i % W
+            let y = i / W
+            for yy in max(0, y - r)...min(H - 1, y + r) {
+                for xx in max(0, x - r)...min(W - 1, x + r) {
+                    let o = (yy * W + xx) * 4
+                    buf[o] = 255; buf[o + 1] = 255; buf[o + 2] = 0; buf[o + 3] = 255
+                }
+            }
+        }
+        for i in diffIdx { paint(&b1, i); paint(&b2, i) }
+
+        guard let n1 = makeNSImage(b1, W, H), let n2 = makeNSImage(b2, W, H) else {
+            fail("Karşılaştırma görüntüsü oluşturulamadı.")
+            return
+        }
+
+        let pct = n == 0 ? 0 : Double(diffIdx.count) * 100.0 / Double(n)
+        var title = String(format: "Farklı piksel: %d (%.3f%%)", diffIdx.count, pct)
+        if c1.width != c2.width || c1.height != c2.height {
+            title += " | Boyutlar farklı: \(c1.width)x\(c1.height) / \(c2.width)x\(c2.height)"
+        }
+        if diffIdx.isEmpty { title = "Resimler birebir aynı" }
+
+        showWindow([makeImagePane(url1.lastPathComponent, n1), makeImagePane(url2.lastPathComponent, n2)], title: title)
+    }
+
+    func makeImagePane(_ title: String, _ image: NSImage) -> NSView {
+        let iv = NSImageView()
+        iv.image = image
+        iv.imageScaling = .scaleProportionallyUpOrDown
+        iv.wantsLayer = true
+        iv.layer?.backgroundColor = NSColor.white.cgColor
+        iv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        iv.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+
+        let label = NSTextField(labelWithString: title)
+        label.font = NSFont.boldSystemFont(ofSize: 13)
+
+        let pane = NSStackView(views: [label, iv])
+        pane.orientation = .vertical
+        pane.alignment = .leading
+        pane.spacing = 4
+        iv.translatesAutoresizingMaskIntoConstraints = false
+        iv.widthAnchor.constraint(equalTo: pane.widthAnchor).isActive = true
+        return pane
+    }
+
+    func computeMarks(_ a: [String], _ b: [String]) -> (Marks, Marks) {
+        var removed = Set<Int>()
+        var inserted = Set<Int>()
+        for change in b.difference(from: a) {
+            switch change {
+            case .remove(let o, _, _): removed.insert(o)
+            case .insert(let o, _, _): inserted.insert(o)
+            }
+        }
+
+        var mA = Marks()
+        var mB = Marks()
+        var i = 0
+        var j = 0
+
+        while i < a.count || j < b.count {
+            let iCommon = i < a.count && !removed.contains(i)
+            let jCommon = j < b.count && !inserted.contains(j)
+            if iCommon && jCommon { i += 1; j += 1; continue }
+
+            var rBlock: [Int] = []
+            var iBlock: [Int] = []
+            while i < a.count && removed.contains(i) { rBlock.append(i); i += 1 }
+            while j < b.count && inserted.contains(j) { iBlock.append(j); j += 1 }
+
+            if rBlock.isEmpty && iBlock.isEmpty {
+                if i < a.count { i += 1 }
+                if j < b.count { j += 1 }
+                continue
+            }
+
+            let pairs = min(rBlock.count, iBlock.count)
+            for k in 0..<pairs {
+                let (ca, cb) = charDiff(a[rBlock[k]], b[iBlock[k]])
+                if let ca = ca, let cb = cb {
+                    mA.chars[rBlock[k]] = ca
+                    mB.chars[iBlock[k]] = cb
+                } else {
+                    mA.fullLines.insert(rBlock[k])
+                    mB.fullLines.insert(iBlock[k])
+                }
+            }
+            for k in pairs..<rBlock.count { mA.fullLines.insert(rBlock[k]) }
+            for k in pairs..<iBlock.count { mB.fullLines.insert(iBlock[k]) }
+        }
+        return (mA, mB)
+    }
+
+    func charDiff(_ s1: String, _ s2: String) -> (Set<Int>?, Set<Int>?) {
+        let c1 = Array(s1)
+        let c2 = Array(s2)
+        if c1.count > 2000 || c2.count > 2000 { return (nil, nil) }
+        var setA = Set<Int>()
+        var setB = Set<Int>()
+        for change in c2.difference(from: c1) {
+            switch change {
+            case .remove(let o, _, _): setA.insert(o)
+            case .insert(let o, _, _): setB.insert(o)
+            }
+        }
+        return (setA, setB)
+    }
+
+    func splitLines(_ s: String) -> [String] {
+        let n = s.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        return n.components(separatedBy: "\n")
+    }
+
+    func makePane(title: String, lines: [String], marks: Marks) -> NSView {
+        let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
+        let result = NSMutableAttributedString()
+
+        for (i, line) in lines.enumerated() {
+            let prefix = String(format: "%4d  ", i + 1)
+            let lineStart = result.length
+            result.append(NSAttributedString(string: prefix + line + "\n", attributes: base))
+
+            let textStart = lineStart + (prefix as NSString).length
+            if marks.fullLines.contains(i) {
+                result.addAttribute(.backgroundColor, value: NSColor.yellow,
+                                    range: NSRange(location: textStart, length: (line as NSString).length))
+            } else if let set = marks.chars[i] {
+                var loc = textStart
+                for (k, ch) in line.enumerated() {
+                    let len = String(ch).utf16.count
+                    if set.contains(k) {
+                        result.addAttribute(.backgroundColor, value: NSColor.yellow,
+                                            range: NSRange(location: loc, length: len))
+                    }
+                    loc += len
+                }
+            }
+        }
+
+        let scroll = NSTextView.scrollableTextView()
+        let textView = scroll.documentView as! NSTextView
+        textView.isEditable = false
+        textView.backgroundColor = .white
+        textView.textStorage?.setAttributedString(result)
+
+        let label = NSTextField(labelWithString: title)
+        label.font = NSFont.boldSystemFont(ofSize: 13)
+
+        let pane = NSStackView(views: [label, scroll])
+        pane.orientation = .vertical
+        pane.alignment = .leading
+        pane.spacing = 4
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.widthAnchor.constraint(equalTo: pane.widthAnchor).isActive = true
+        return pane
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
+EOF
+
+mkdir -p "$APP/Contents/MacOS"
+
+cat > "$APP/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>DosyaFarkBulucu</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.local.dosyafarkbulucu</string>
+    <key>CFBundleName</key>
+    <string>DosyaFarkBulucu</string>
+    <key>CFBundleDisplayName</key>
+    <string>Dosya Fark Bulucu</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.0</string>
+    <key>CFBundleVersion</key>
+    <string>3</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSArchitecturePriority</key>
+    <array>
+        <string>arm64</string>
+    </array>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+swiftc -O -swift-version 5 \
+  -target arm64-apple-macos15.0 \
+  -o "$APP/Contents/MacOS/DosyaFarkBulucu" \
+  "$SRC"
+
+chmod +x "$APP/Contents/MacOS/DosyaFarkBulucu"
+codesign --force --deep --sign - "$APP"
+rm -f "$SRC"
+
+open "$APP"
